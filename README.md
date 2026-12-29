@@ -106,3 +106,21 @@ meltano elt tap-tiktok target-jsonl
 
 See the [dev guide](https://sdk.meltano.com/en/latest/dev_guide.html) for more instructions on how to use the SDK to 
 develop your own taps and targets.
+
+## Berichtskorrekturen
+
+Der Fork prüft den fachlichen API-Status auch bei HTTP 200. Temporäre Fehler
+werden über die SDK-Wiederholungen behandelt. Fehlerhafte Antworten brechen
+den Stream ab. In-App-Berichte werden über ID und Tag zusammengeführt.
+
+Die Attributberichte verwenden eine Lifetime-Abfrage je Objekt. Die zur
+Abfrage benötigten Kosten werden vor der Ausgabe entfernt. Die Berichte
+sind keine historischen Momentaufnahmen.
+
+Bei `calendar_refresh: true` werden mindestens sieben abgeschlossene Tage
+erneut geladen, montags 30 Tage, zum Monatsanfang 90 Tage und zum
+Quartalsanfang der Zeitraum ab `start_date`. Bei einem älteren Lesestand
+beginnt der Abruf entsprechend früher. Die Tagesfenster umfassen bis zu
+30 Tage, die Berichtsseiten bis zu 1.000 Zeilen.
+
+Offline-Tests mit `python -m unittest tap_tiktok.tests.test_reports`.

@@ -14,6 +14,10 @@ plugins:
     - name: advertiser_id
     - name: access_token
       kind: password
+    - name: calendar_refresh
+      kind: boolean
+    - name: lookback
+      kind: integer
     - name: start_date
       value: '2022-01-01T00:00:00Z'
     config:

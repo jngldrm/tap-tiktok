@@ -1,5 +1,4 @@
 """Stream type classes for tap-tiktok."""
-import copy
 import json
 import datetime
 import dateutil
@@ -241,6 +240,15 @@ DATE_FORMAT = "%Y-%m-%d"
 STEP_NUM_DAYS = 30
 
 
+def refresh_start(first, bookmark, today, lookback, calendar):
+    """Use report dates, including all days missed since the bookmark."""
+    if calendar:
+        if today.day == 1 and today.month in (1, 4, 7, 10):
+            return first
+        lookback = max(lookback, 90 if today.day == 1 else 30 if today.weekday() == 0 else 7)
+    return max(first, min(bookmark, today - datetime.timedelta(days=lookback)))
+
+
 class AdsMetricsByDayStream(TikTokReportsStream):
     tiktok_metrics = []
     data_level = "AUCTION_AD"
@@ -252,25 +260,19 @@ class AdsMetricsByDayStream(TikTokReportsStream):
         self, context: Optional[dict], next_page_token: Optional[Any]
     ) -> Dict[str, Any]:
         """Return a dictionary of values to be used in URL parameterization."""
-        if isinstance(next_page_token, dict) and next_page_token["start_date"] is not None:
-            start_date = datetime.datetime.strptime(next_page_token["start_date"], DATE_FORMAT)
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        if next_page_token:
+            start_date = datetime.date.fromisoformat(next_page_token["start_date"])
         else:
-            start_date = self.get_starting_timestamp(context)
-
-            # picking up where we left off on the last run (or first run), adjust for lookback if set
-            lookback_window = self.config["lookback"]
-            if lookback_window > 0:
-                # if lookback is configured, we want to refetch data for the entire lookback window
-                # (or as far back as the configured start date, whichever is the most recent date)
-                start_date = max(
-                    min(start_date, datetime.datetime.now(tz=start_date.tzinfo) - datetime.timedelta(days=lookback_window)),
-                    dateutil.parser.isoparse(self.config["start_date"]),
-                )
-
-        yesterday = datetime.datetime.now(tz=start_date.tzinfo) - datetime.timedelta(days=1)
-        end_date = min(start_date + datetime.timedelta(days=STEP_NUM_DAYS), yesterday)
+            first = dateutil.parser.isoparse(self.config["start_date"]).date()
+            bookmark = self.get_starting_timestamp(context)
+            start_date = refresh_start(first, bookmark.date() if bookmark else first,
+                                       today, self.config["lookback"],
+                                       self.config.get("calendar_refresh", False))
+        yesterday = today - datetime.timedelta(days=1)
+        end_date = min(start_date + datetime.timedelta(days=STEP_NUM_DAYS - 1), yesterday)
         params: dict = {
-            "page_size": 10,
+            "page_size": 1000,
             "advertiser_id": self.config.get("advertiser_id"),
             "service_type": "AUCTION",
             "report_type": "BASIC",
@@ -304,12 +306,12 @@ class AdsMetricsByDayStream(TikTokReportsStream):
         current_page = self._get_page_info("$.data.page_info.page", response.json()) or 0
         total_pages = self._get_page_info("$.data.page_info.total_page", response.json()) or 0
         start_date = datetime.datetime.strptime(parse_qs(urlparse(response.request.url).query)['start_date'][0],DATE_FORMAT)
-        yesterday = datetime.datetime.now(tz=start_date.tzinfo) - datetime.timedelta(days=1)
+        yesterday = datetime.datetime.utcnow() - datetime.timedelta(days=1)
         end_date = datetime.datetime.strptime(parse_qs(urlparse(response.request.url).query)['end_date'][0], DATE_FORMAT)
         if current_page < total_pages:
             return {
                 "page": current_page + 1,
-                "start_date": previous_token["start_date"] if previous_token else None
+                "start_date": start_date.strftime(DATE_FORMAT)
             }
         elif end_date.date() < yesterday.date():
             return {
@@ -325,90 +327,63 @@ class CampaignMetricsByDayStream(AdsMetricsByDayStream):
     status_field = "campaign_status"
 
 ATTRIBUTE_METRICS = [
-    "campaign_name", "objective_type", "campaign_id", "adgroup_name", "placement", "adgroup_id", "ad_name", "ad_text",
-    "tt_app_id", "tt_app_name", "mobile_app_id", "promotion_type", "dpa_target_audience_type"
+    "campaign_name", "objective_type", "campaign_id", "adgroup_name", "adgroup_id",
+    "ad_name", "ad_text", "tt_app_id", "tt_app_name", "mobile_app_id",
+    "promotion_type", "dpa_target_audience_type",
 ]
 
 
-class AdsAttributeMetricsStream(AdsMetricsByDayStream):
+class AttributeStream(TikTokReportsStream):
+    """Request attributes at entity grain with a required numeric anchor."""
+
+    path = "/"
+    replication_key = None
+
+    def get_url_params(self, context, next_page_token):
+        return {
+            "advertiser_id": self.config["advertiser_id"],
+            "service_type": "AUCTION",
+            "report_type": "BASIC",
+            "data_level": self.data_level,
+            "dimensions": json.dumps(self.primary_keys),
+            "metrics": json.dumps(["spend", *self.attributes]),
+            "query_lifetime": "true",
+            "page_size": 1000,
+            "page": next_page_token or 1,
+            "filtering": json.dumps([{
+                "field_name": self.status_field, "filter_type": "IN",
+                "filter_value": json.dumps(["STATUS_ALL" if self.config.get("include_deleted")
+                                             else "STATUS_NOT_DELETE"]),
+            }]),
+        }
+
+    def get_next_page_token(self, response, previous_token):
+        return TikTokStream.get_next_page_token(self, response, previous_token)
+
+    def post_process(self, row, context=None):
+        record = super().post_process(row, context)
+        record.pop("spend", None)
+        return record
+
+
+class AdsAttributeMetricsStream(AttributeStream):
     name = "ads_attribute_metrics"
-    tiktok_metrics = ATTRIBUTE_METRICS
-    path = "/"
+    data_level = "AUCTION_AD"
+    status_field = "ad_status"
     primary_keys = ["ad_id"]
-    replication_key = None
-    properties = [
-        th.Property("ad_id", th.StringType),
-    ]
-    properties += [th.Property(metric, th.StringType if metric in ["campaign_id", "adgroup_id"] else th.StringType) for metric in ATTRIBUTE_METRICS]
-    schema = th.PropertiesList(*properties).to_dict()
-
-    def get_url_params(
-        self, context: Optional[dict], next_page_token: Optional[Any]
-    ) -> Dict[str, Any]:
-        """Return a dictionary of values to be used in URL parameterization."""
-        params: dict = {
-            "page_size": 10,
-            "advertiser_id": self.config.get("advertiser_id"),
-            "service_type": "AUCTION",
-            "report_type": "BASIC",
-            "data_level": "AUCTION_AD",
-            "dimensions": json.dumps(["ad_id", "stat_time_day"]),
-            "metrics": json.dumps(self.tiktok_metrics)
-        }
-        if next_page_token:
-            params["page"] = next_page_token["page"]
-        return params
-
-    def get_next_page_token(
-        self, response: requests.Response, previous_token: Optional[Any]
-    ) -> Optional[Any]:
-        """Return a token for identifying next page or None if no more pages."""
-        current_page = self._get_page_info("$.data.page_info.page", response.json()) or 0
-        total_pages = self._get_page_info("$.data.page_info.total_page", response.json()) or 0
-        if current_page < total_pages:
-            return {"page": current_page + 1}
-        return None
+    attributes = ATTRIBUTE_METRICS
+    schema = th.PropertiesList(*[th.Property(k, th.StringType)
+                                 for k in primary_keys + attributes]).to_dict()
 
 
-class CampaignsAttributeMetricsStream(CampaignMetricsByDayStream):
+class CampaignsAttributeMetricsStream(AttributeStream):
     name = "campaigns_attribute_metrics"
+    data_level = "AUCTION_CAMPAIGN"
     status_field = "campaign_status"
-    tiktok_metrics = ATTRIBUTE_METRICS
-    path = "/"
     primary_keys = ["campaign_id"]
-    replication_key = None
-    properties = [
-        th.Property("campaign_id", th.IntegerType),
-    ]
-    properties += [th.Property(metric, th.StringType if metric in ["campaign_id", "adgroup_id"] else th.StringType) for metric in ATTRIBUTE_METRICS]
-    schema = th.PropertiesList(*properties).to_dict()
-
-    def get_url_params(
-        self, context: Optional[dict], next_page_token: Optional[Any]
-    ) -> Dict[str, Any]:
-        """Return a dictionary of values to be used in URL parameterization."""
-        params: dict = {
-            "page_size": 10,
-            "advertiser_id": self.config.get("advertiser_id"),
-            "service_type": "AUCTION",
-            "report_type": "BASIC",
-            "data_level": "AUCTION_CAMPAIGN",
-            "dimensions": json.dumps(["campaign_id", "stat_time_day"]),
-            "metrics": json.dumps(self.tiktok_metrics)
-        }
-        if next_page_token:
-            params["page"] = next_page_token["page"]
-        return params
-
-    def get_next_page_token(
-        self, response: requests.Response, previous_token: Optional[Any]
-    ) -> Optional[Any]:
-        """Return a token for identifying next page or None if no more pages."""
-        current_page = self._get_page_info("$.data.page_info.page", response.json()) or 0
-        total_pages = self._get_page_info("$.data.page_info.total_page", response.json()) or 0
-        if current_page < total_pages:
-            return {"page": current_page + 1}
-        return None
+    attributes = ["campaign_name", "objective_type"]
+    schema = th.PropertiesList(*[th.Property(k, th.StringType)
+                                 for k in primary_keys + attributes]).to_dict()
 
 
 BASIC_DATA_METRICS = [
@@ -638,7 +613,29 @@ IN_APP_EVENT_METRICS = [
 ]
 
 
-class AdsInAppEventMetricsByDayStream(AdsMetricsByDayStream):
+class InAppChunks:
+    """Join independently paginated metric chunks by entity and date."""
+
+    def request_records(self, context):
+        rows = {}
+        for offset in range(0, len(IN_APP_EVENT_METRICS), 87):
+            self.tiktok_metrics = IN_APP_EVENT_METRICS[offset:offset + 87]
+            seen = set()
+            for row in super().request_records(context):
+                key = tuple(row["dimensions"][field] for field in self.primary_keys)
+                if key in seen:
+                    raise RuntimeError("Duplicate in-app report key")
+                seen.add(key)
+                if offset == 0:
+                    rows[key] = row
+                elif key in rows:
+                    rows[key]["metrics"].update(row["metrics"])
+            if rows.keys() != seen:
+                raise RuntimeError("Incomplete TikTok in-app report")
+        yield from rows.values()
+
+
+class AdsInAppEventMetricsByDayStream(InAppChunks, AdsMetricsByDayStream):
     name = "ads_in_app_event_metrics_by_day"
     path = "/"
     primary_keys = ["ad_id", "stat_time_day"]
@@ -650,42 +647,7 @@ class AdsInAppEventMetricsByDayStream(AdsMetricsByDayStream):
     properties += [th.Property(metric, th.StringType) for metric in IN_APP_EVENT_METRICS]
     schema = th.PropertiesList(*properties).to_dict()
 
-    def request_records(self, context: Optional[dict]) -> Iterable[dict]:
-        next_page_token: Any = None
-        finished = False
-        decorated_request = self.request_decorator(self._request)
-
-        while not finished:
-            rows = {}
-            for i in range(2):
-                chunk_size = len(IN_APP_EVENT_METRICS) // 2
-                self.tiktok_metrics = IN_APP_EVENT_METRICS[chunk_size * i: (i + 1) * chunk_size]
-                prepared_request = self.prepare_request(
-                    context, next_page_token=next_page_token
-                )
-                resp = decorated_request(prepared_request, context)
-                for row in self.parse_response(resp):
-                    primary_key = tuple(row['dimensions'][key] for key in self.primary_keys)
-                    if rows.get(primary_key) is None:
-                        rows[primary_key] = row
-                    else:
-                        rows[primary_key]['metrics'] = {**row['metrics'], **rows[primary_key]['metrics']}
-            for row in rows.values():
-                yield row
-            previous_token = copy.deepcopy(next_page_token)
-            next_page_token = self.get_next_page_token(
-                response=resp, previous_token=previous_token
-            )
-            if next_page_token and next_page_token == previous_token:
-                raise RuntimeError(
-                    f"Loop detected in pagination. "
-                    f"Pagination token {next_page_token} is identical to prior token."
-                )
-            # Cycle until get_next_page_token() no longer returns a value
-            finished = not next_page_token
-
-
-class CampaignsInAppEventMetricsByDayStream(CampaignMetricsByDayStream):
+class CampaignsInAppEventMetricsByDayStream(InAppChunks, CampaignMetricsByDayStream):
     name = "campaigns_in_app_event_metrics_by_day"
     status_field = "campaign_status"
     path = "/"
@@ -697,37 +659,3 @@ class CampaignsInAppEventMetricsByDayStream(CampaignMetricsByDayStream):
     ]
     properties += [th.Property(metric, th.StringType) for metric in IN_APP_EVENT_METRICS]
     schema = th.PropertiesList(*properties).to_dict()
-
-    def request_records(self, context: Optional[dict]) -> Iterable[dict]:
-        next_page_token: Any = None
-        finished = False
-        decorated_request = self.request_decorator(self._request)
-
-        while not finished:
-            rows = {}
-            for i in range(2):
-                chunk_size = len(IN_APP_EVENT_METRICS) // 2
-                self.tiktok_metrics = IN_APP_EVENT_METRICS[chunk_size * i: (i + 1) * chunk_size]
-                prepared_request = self.prepare_request(
-                    context, next_page_token=next_page_token
-                )
-                resp = decorated_request(prepared_request, context)
-                for row in self.parse_response(resp):
-                    primary_key = tuple(row['dimensions'][key] for key in self.primary_keys)
-                    if rows.get(primary_key) is None:
-                        rows[primary_key] = row
-                    else:
-                        rows[primary_key]['metrics'] = {**row['metrics'], **rows[primary_key]['metrics']}
-            for row in rows.values():
-                yield row
-            previous_token = copy.deepcopy(next_page_token)
-            next_page_token = self.get_next_page_token(
-                response=resp, previous_token=previous_token
-            )
-            if next_page_token and next_page_token == previous_token:
-                raise RuntimeError(
-                    f"Loop detected in pagination. "
-                    f"Pagination token {next_page_token} is identical to prior token."
-                )
-            # Cycle until get_next_page_token() no longer returns a value
-            finished = not next_page_token

@@ -76,6 +76,12 @@ class TapTikTok(Tap):
             description="If true then deleted status entities will also be returned"
         ),
         th.Property(
+            "calendar_refresh",
+            th.BooleanType,
+            default=False,
+            description="Expand daily refreshes on Mondays and month or quarter starts",
+        ),
+        th.Property(
             "lookback",
             th.IntegerType,
             default=0,

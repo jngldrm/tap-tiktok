@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 
 from singer_sdk.helpers.jsonpath import extract_jsonpath
 from singer_sdk.streams import RESTStream
+from singer_sdk.exceptions import FatalAPIError, RetriableAPIError
 
 DATE_FORMAT = "%Y-%m-%d"
 
@@ -15,6 +16,24 @@ class TikTokStream(RESTStream):
     url_base = "https://business-api.tiktok.com/open_api/v1.3"
 
     records_jsonpath = "$.data.list[*]"
+
+    def validate_response(self, response):
+        """Check the application status even for HTTP 200 responses."""
+        if response.status_code in (408, 429) or response.status_code >= 500:
+            raise RetriableAPIError("Temporary TikTok HTTP failure", response)
+        if not response.ok:
+            raise FatalAPIError(f"TikTok HTTP status {response.status_code}")
+        try:
+            body = response.json()
+        except ValueError:
+            raise RetriableAPIError("Invalid TikTok JSON", response) from None
+        code = body.get("code")
+        if code in (40100, 40102, 50000, 50001, 50002):
+            raise RetriableAPIError(f"Temporary TikTok error {code}", response)
+        if code != 0:
+            raise FatalAPIError(f"TikTok error {code} in {self.name}")
+        if not isinstance((body.get("data") or {}).get("list"), list):
+            raise FatalAPIError(f"Missing TikTok list in {self.name}")
 
     @property
     def http_headers(self) -> dict:
@@ -49,7 +68,7 @@ class TikTokStream(RESTStream):
         if next_page_token:
             params["page"] = next_page_token
         params["filtering"] = json.dumps({"primary_status": "STATUS_ALL" if self.config.get("include_deleted") else "STATUS_NOT_DELETE"})
-        params["page_size"] = 10
+        params["page_size"] = 100
         return params
 
 
